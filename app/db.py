@@ -68,6 +68,24 @@ CREATE TABLE IF NOT EXISTS replica_fault (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
     fault_seq  INTEGER NOT NULL
 );
+
+-- 主库 change_log 的副本侧暂存（spool）：先把日志窗口搬进副本文件再折叠，
+-- 崩溃后重启无需重读已暂存的主库日志；仅已折叠进 read_index 的数据参与查询。
+CREATE TABLE IF NOT EXISTS log_spool (
+    id          INTEGER PRIMARY KEY,   -- 与主库 change_log.id 一致
+    seq         INTEGER NOT NULL,
+    device_id   INTEGER NOT NULL,
+    op          TEXT NOT NULL CHECK (op IN ('register', 'correct', 'revoke')),
+    old_status  TEXT,
+    new_status  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_log_spool_seq ON log_spool(seq, id);
+
+CREATE TABLE IF NOT EXISTS spool_progress (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    spooled_seq  INTEGER NOT NULL       -- 已读入副本暂存区的最高主库提交号
+);
+INSERT OR IGNORE INTO spool_progress (id, spooled_seq) VALUES (1, 0);
 """
 
 

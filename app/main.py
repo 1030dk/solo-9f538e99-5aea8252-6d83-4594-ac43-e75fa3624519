@@ -60,6 +60,21 @@ def _dbs() -> tuple[sqlite3.Connection, sqlite3.Connection]:
     return app_state.primary, app_state.replica
 
 
+def _query_dbs() -> tuple[sqlite3.Connection, sqlite3.Connection]:
+    """/query 专用连接：每次查询各开一对只读连接，请求结束即关闭。
+
+    - 与写入连接分离且不走写锁：推进暂停在日志窗口之间时查询不必排队，
+      WAL 下读不阻塞写、写不阻塞读；
+    - 每请求独立连接：多个查询并发时各自的 BEGIN DEFERRED 快照互不干扰，
+      整批设备固定在查询开始时的同一提交点。
+    """
+    from .config import get_paths
+    from .db import init_primary, init_replica
+
+    paths = get_paths()
+    return init_primary(paths.primary), init_replica(paths.replica)
+
+
 @app.post("/maintenance/batch", response_model=BatchResponse, tags=["主库写入"])
 def maintenance_batch(
     req: BatchRequest,
@@ -85,8 +100,8 @@ def replica_advance(
         before = replay.replica_last_seq(replica)
         try:
             applied = replay.advance(primary, replica, req.max_commits)
-        except replay.ReplayFault as exc:
-            # 故障前已完整应用的提交保留；故障提交未开启事务，进度不变
+        except replay.ReplayError as exc:
+            # 故障/日志缺口前已完整应用的提交保留；中止提交未开启折叠事务，进度不变
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         after = replay.replica_last_seq(replica)
     return AdvanceResponse(
@@ -136,11 +151,15 @@ def replica_fault_clear(
 @app.post("/query", response_model=QueryResponse, tags=["查询"])
 def query(
     req: QueryRequest,
-    dbs: tuple[sqlite3.Connection, sqlite3.Connection] = Depends(_dbs),
+    dbs: tuple[sqlite3.Connection, sqlite3.Connection] = Depends(_query_dbs),
 ) -> QueryResponse:
-    """按设备号（1～32）、已签发最低提交号和两项读取上限查询检修状态。"""
+    """按设备号（1～32）、已签发最低提交号和两项读取上限查询检修状态。
+
+    使用查询专用连接、不持有写锁：副本推进暂停在日志窗口之间时本接口仍可
+    立即返回；查询不等待、不推进副本，整批读同一个提交点。
+    """
     primary, replica = dbs
-    with _locked():
+    try:
         try:
             return execute_query(primary, replica, req)
         except PrimaryStaleError as exc:
@@ -157,3 +176,6 @@ def query(
                     "log_read_cap": exc.req.log_read_cap,
                 },
             ) from exc
+    finally:
+        primary.close()
+        replica.close()
